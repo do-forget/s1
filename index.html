@@ -531,6 +531,9 @@ dialog#viewer{height:100dvh;max-height:100dvh}
 .pg.--left > .bmk{right:auto;left:9%}
 .sv-marks{position:absolute;left:0;top:0;width:0;height:0;pointer-events:none}
 .sv-marks .bmk{position:absolute;left:clamp(4px,1.6vw,22px);width:10px;height:2.4em;background:linear-gradient(90deg,#64120d,#a8281f 45%,#74150f);clip-path:polygon(0 0,100% 0,100% 100%,50% 78%,0 100%)}
+/* touch screens: a slider thumb a finger can find */
+@media (pointer:coarse){#seek{height:32px}#seek::-webkit-slider-thumb{width:22px;height:22px;margin-top:-9px}#seek::-moz-range-thumb{width:20px;height:20px}}
+@media (pointer:coarse) and (max-height:520px) and (orientation:landscape){#seek{height:26px}#seek::-webkit-slider-thumb{width:20px;height:20px;margin-top:-8px}}
 
 /* ---------- fallback ---------- */
 body.fallback{overflow:auto}
@@ -1451,6 +1454,7 @@ function mount(start){
     startPage:start||0,mobileScrollSupport:false,showPageCorners:false,disableFlipByClick:false,
     clickEventForward:true,swipeDistance:24,startZIndex:2});
   pf.loadFromHTML(book.pages.map(function(p){return p.el}));
+  handlePages();
   pf.on('flip',function(e){onFlip(e.data)});
   pf.on('changeState',function(e){onState(e.data)});
   fstate='read';hlMarks=[];if(hl)hl.done=false;
@@ -1458,6 +1462,89 @@ function mount(start){
   onFlip(pf.getCurrentPageIndex(),true);
 }
 function build(start){book=paginate();mount(start)}
+/* ---------- taking hold of a page ----------
+   a page can be taken at any height and folds from where it was taken; the corner that lifts
+   follows the pull, so pulling up from mid-page no longer jumps. Let go and it turns once it is
+   pulled far enough or flicked, and lies back otherwise. On touch the fold starts as soon as the
+   finger moves, a tap turns the page, a swipe turns it either way and two fingers do nothing.
+   Only the main mouse button turns pages, and links or buttons inside a page are never grabbed. */
+var GRABLESS='a,button,input,select,textarea,label,summary,[role=button]';
+function foldAt(t){
+  this.setState('user_fold');
+  if(this.calc===null){
+    var p0=this.app.mousePosition||t;
+    if(!this.start(p0))return;
+    this.__g=this.render.convertToPage(p0);this.__spine=this.__g.x<=0;this.__trail=[];this.__flick=0;this.__pull=0;
+  }
+  var r=this.getBoundsRect(),W=r.pageWidth,H=r.height,g=this.__g,p=this.render.convertToPage(t);
+  this.__trail.push({x:p.x,t:performance.now()});if(this.__trail.length>10)this.__trail.shift();
+  var dx=p.x-g.x,dy=p.y-g.y,ay=clamp(g.y,0,H);
+  var ex=this.__spine?0:W;                                      /* a page brought in from off screen enters at the spine */
+  /* the fold may only tilt as far as the page has been pulled: the far edge never folds more than the pull,
+     so a page taken mid-edge starts upright and leans gradually, while a corner can run diagonal at once */
+  var far=dy<0?H-ay:ay,lim=Math.min(Math.abs(dx)*2.4,dx*dx/(2*Math.max(far,1)));
+  var bx=ex+Math.min(dx,-1),by=ay+(dx<-1?clamp(dy,-lim,lim):0);
+  this.__pull=ex-bx;
+  /* the fold is the line halfway between the edge point (W,ay) and where it is pulled to */
+  var nx=bx-W,ny=by-ay,nn=nx*nx+ny*ny,mx=(W+bx)/2,my=(ay+by)/2;
+  var lifts=function(cy){return (W-mx)*nx+(cy-my)*ny<0};
+  var c=this.calc.getCorner(),cy=c==='bottom'?H:0;
+  if(!lifts(cy)){var o=c==='bottom'?'top':'bottom',oy=o==='bottom'?H:0;
+    if(lifts(oy)){this.calc=new this.calc.constructor(this.calc.getDirection(),o,String(W),String(H));cy=oy}}
+  var k=2*((W-mx)*nx+(cy-my)*ny)/nn,X=W-k*nx,Y=cy-k*ny;
+  if(Math.abs(Y-cy)<.75)Y=cy+(cy?-.75:.75);   /* a fold exactly upright is a degenerate case for the page-flip maths */
+  this.do({x:X,y:Y});
+}
+function letGo(){
+  if(this.calc===null)return;
+  var pos=this.calc.getPosition(),r=this.getBoundsRect(),W=r.pageWidth,cy=this.calc.getCorner()==='bottom'?r.height:0;
+  var tr=this.__trail||[],v=0,now=performance.now();
+  if(tr.length>1&&now-tr[tr.length-1].t<110){var b=tr[tr.length-1],a=b;
+    for(var i=tr.length-2;i>=0&&b.t-tr[i].t<=100;i--)a=tr[i];
+    if(b.t>a.t)v=(b.x-a.x)/(b.t-a.t)}                         /* px per ms; below zero means toward the spine */
+  var pull=this.__pull||0,turn;
+  if(this.__flick===1||(v<-.45&&pull>12))turn=true;
+  else if(v>.45)turn=false;
+  else turn=this.__spine?pull>W*.3:(pos.x<=0||pull>W*.5);
+  this.__flick=0;this.__trail=[];
+  this.animateFlippingTo(pos,{x:turn?-W:W,y:cy},turn);
+}
+function handlePages(){
+  var fc=pf.getFlipController(),ui=pf.getUI(),T=null;
+  fc.fold=foldAt;fc.stopMove=letGo;
+  ui.checkTarget=function(el){return !(el&&el.closest&&el.closest(GRABLESS))};
+  ui.removeHandlers();
+  var down=ui.onMouseDown;ui.onMouseDown=function(e){if(e.button===0)down(e)};
+  function drop(){T=null;cancelTouch()}
+  ui.onTouchStart=function(e){
+    if(e.touches.length>1){drop();return}
+    var c=e.changedTouches[0];if(!c||!ui.checkTarget(e.target))return;
+    var p=ui.getMousePos(c.clientX,c.clientY);
+    T={x:p.x,y:p.y,t:performance.now()};pf.startUserTouch(p);e.preventDefault();
+  };
+  ui.onTouchMove=function(e){
+    if(!T)return;
+    if(e.touches.length>1){drop();return}
+    var c=e.changedTouches[0];if(!c)return;
+    pf.userMove(ui.getMousePos(c.clientX,c.clientY),true);
+    if(e.cancelable)e.preventDefault();
+  };
+  ui.onTouchEnd=function(e){
+    if(!T)return;
+    var s=T,c=e.changedTouches[0];T=null;if(!c){cancelTouch();return}
+    var p=ui.getMousePos(c.clientX,c.clientY),dt=performance.now()-s.t,dx=p.x-s.x,dy=p.y-s.y;
+    if(pf.isUserTouch&&pf.isUserMove&&dt<360&&Math.abs(dx)>28&&Math.abs(dy)<Math.abs(dx)*.9){
+      var want=dx<0?0:1,cl=fc.getCalculation();
+      if(cl&&cl.getDirection()===want){fc.__flick=1;pf.userStop(p);return}
+      pf.isUserTouch=false;pf.isUserMove=false;if(cl)fc.stopMove();
+      var r=pf.getRender().getRect(),corner=s.y-r.top<r.height/2?'top':'bottom';
+      if(want===0)pf.flipNext(corner);else pf.flipPrev(corner);
+      return;
+    }
+    pf.userStop(p);
+  };
+  ui.setHandlers();
+}
 
 function setShift(s){shift.classList.toggle('front',s==='front');shift.classList.toggle('back',s==='back');shift.classList.toggle('open',s==='open')}
 function syncShift(){var i=pf.getCurrentPageIndex(),n=pf.getPageCount();setShift(i===0?'front':i===n-1?'back':'open')}
@@ -2173,6 +2260,7 @@ D.addEventListener('keydown',function(e){
   if(!pf)return;
   if(k==='ArrowRight'||k==='PageDown'){e.preventDefault();pf.flipNext()}
   else if(k==='ArrowLeft'||k==='PageUp'){e.preventDefault();pf.flipPrev()}
+  else if(k===' '&&!(tg&&tg.closest&&tg.closest('button,a,[role=tab]'))){e.preventDefault();if(e.shiftKey)pf.flipPrev();else pf.flipNext()}
   else if(k==='Home'){e.preventDefault();goPage(2)}
   else if(k==='End'){e.preventDefault();goPage(book.pages.length-3)}
   else if(k==='t'||k==='T'||k==='ㅅ'){e.preventDefault();openFind('toc')}
